@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Timeline Analyzer - Single Line Mode</title>
+    <style>
+        :root { --bg: #f8f9fa; --border: #dee2e6; --header-bg: #212529; --accent: #ffa726; }
+        body { font-family: 'Segoe UI', Tahoma, sans-serif; background: var(--bg); margin: 0; padding: 20px; }
+        .container { background: white; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); padding: 20px; }
+        .controls { margin-bottom: 20px; border-bottom: 2px solid #eee; padding-bottom: 20px; display: flex; flex-wrap: wrap; gap: 20px; align-items: flex-end; }
+        .control-group { display: flex; flex-direction: column; gap: 5px; }
+        input[type="text"] { padding: 8px; border: 1px solid #ccc; border-radius: 4px; width: 250px; }
+        .filter-tag { display: inline-block; padding: 6px 15px; margin: 5px; background: #e9ecef; border-radius: 20px; cursor: pointer; font-size: 14px; }
+        .filter-tag.active { background: var(--accent); color: white; font-weight: bold; }
+        .timeline-wrapper { overflow-x: auto; border: 1px solid var(--border); border-radius: 4px; max-height: 75vh; }
+        table { border-collapse: collapse; width: 100%; table-layout: fixed; }
+        th { background: var(--header-bg); color: var(--accent); padding: 12px; position: sticky; top: 0; z-index: 10; border: 1px solid #343a40; text-align: center; cursor: grab; }
+        td { border: 1px solid var(--border); vertical-align: top; padding: 8px; font-family: 'Consolas', monospace; font-size: 12px; background: white; }
+        .col-time { width: 180px; background: #f1f3f5; font-weight: bold; text-align: center; position: sticky; left: 0; z-index: 5; }
+        .col-data { width: 450px; }
+        .payload { white-space: pre-wrap; display: block; background: #fdfdfe; padding: 8px; border-radius: 3px; color: #2e7d32; border: 1px inset #eee; margin-top: 5px; line-height: 1.4; word-break: break-all; }
+        .empty-cell { background: #fafafa; color: #ccc; text-align: center; padding-top: 20px; font-style: italic; }
+        .dir-label { font-size: 10px; color: #d63031; text-transform: uppercase; font-weight: bold; }
+        button { padding: 8px 16px; cursor: pointer; border-radius: 4px; border: 1px solid #ccc; background: #fff; }
+        button.primary { background: var(--header-bg); color: white; border: none; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <div class="controls">
+        <div class="control-group">
+            <label><b>1. Select Log File</b></label>
+            <input type="file" id="fileInput" accept=".txt,.log">
+        </div>
+        <div class="control-group">
+            <label><b>2. Skip Pattern (Regex)</b></label>
+            <input type="text" id="skipPattern" placeholder="e.g. heartbeat|ping" oninput="buildTimeline()">
+        </div>
+        <div class="control-group" style="flex-direction: row;">
+            <button class="primary" onclick="processLogs()">Analyze Logs</button>
+            <button onclick="location.reload()">Reset</button>
+        </div>
+    </div>
+    <div id="filter-selector" style="margin-bottom: 20px;"></div>
+    <div class="timeline-wrapper">
+        <table id="timeline-table">
+            <thead id="table-head"></thead>
+            <tbody id="table-body"></tbody>
+        </table>
+    </div>
+</div>
+
+<script>
+    let allLogs = [];
+    let activeFilters = [];
+    // This regex ensures we capture the 4 distinct parts of your log format
+    const headerRegex = /^(\d{4}\/\d{2}\/\d{2}\s\d{2}:\d{2}:\d{2})\s*:\s*(\[.*?\])\s*:\s*(.*?)\s*:\s*(.*)$/;
+
+    function processLogs() {
+        const fileInput = document.getElementById('fileInput');
+        if (!fileInput.files.length) return alert("Select a file.");
+
+        const reader = new FileReader();
+        reader.onload = function(e) {
+            const lines = e.target.result.split(/\r?\n/);
+            allLogs = [];
+
+            lines.forEach((line, index) => {
+                const trimmed = line.trim();
+                if (!trimmed) return;
+
+                const match = trimmed.match(headerRegex);
+                if (match) {
+                    allLogs.push({
+                        // Adding index to timestamp to handle multiple logs in the exact same second
+                        sortKey: match[1] + "_" + index, 
+                        ts: match[1],
+                        direction: match[2],
+                        filter: match[3].trim(),
+                        payload: match[4].trim()
+                    });
+                }
+            });
+
+            if (allLogs.length === 0) alert("No logs matched. Please check the console (F12) for a sample line.");
+            else renderFilterButtons();
+        };
+        reader.readAsText(fileInput.files[0]);
+    }
+
+    function renderFilterButtons() {
+        const container = document.getElementById('filter-selector');
+        container.innerHTML = '<strong>Filters: </strong>';
+        const unique = [...new Set(allLogs.map(l => l.filter))].sort();
+        unique.forEach(f => {
+            const span = document.createElement('span');
+            span.className = 'filter-tag' + (activeFilters.includes(f) ? ' active' : '');
+            span.innerText = f;
+            span.onclick = () => {
+                span.classList.toggle('active');
+                activeFilters = activeFilters.includes(f) ? activeFilters.filter(i => i !== f) : [...activeFilters, f];
+                buildTimeline();
+            };
+            container.appendChild(span);
+        });
+    }
+
+    function buildTimeline() {
+        const head = document.getElementById('table-head');
+        const body = document.getElementById('table-body');
+        const skipText = document.getElementById('skipPattern').value.trim();
+        let skipRegex = null;
+        if (skipText) { try { skipRegex = new RegExp(skipText, 'i'); } catch(e) {} }
+
+        head.innerHTML = ''; body.innerHTML = '';
+        if (activeFilters.length === 0) return;
+
+        // Use sortKey to ensure exact order from the file is preserved
+        const uniqueSortKeys = [...new Set(allLogs.map(l => l.sortKey))].sort();
+
+        let headerHtml = `<tr><th class="col-time">Time (Global)</th>`;
+        activeFilters.forEach((f, idx) => {
+            headerHtml += `<th class="col-data" draggable="true" ondragstart="drag(${idx})" ondragover="allowDrop(event)" ondrop="drop(${idx})">⠿ ${f}</th>`;
+        });
+        head.innerHTML = headerHtml + `</tr>`;
+
+        uniqueSortKeys.forEach(key => {
+            const rowEntries = allLogs.filter(l => l.sortKey === key && activeFilters.includes(l.filter));
+            if (skipRegex && rowEntries.some(e => skipRegex.test(e.payload) || skipRegex.test(e.filter))) return;
+            if (rowEntries.length === 0) return;
+
+            // Take the readable timestamp for display
+            const displayTs = rowEntries[0].ts;
+            let rowHtml = `<tr><td class="col-time">${displayTs}</td>`;
+            
+            activeFilters.forEach(fName => {
+                const entry = rowEntries.find(l => l.filter === fName);
+                if (entry) {
+                    let display = entry.payload;
+                    try { 
+                        // Try to find JSON start if present
+                        const start = entry.payload.indexOf('{');
+                        if (start !== -1) {
+                            const clean = entry.payload.substring(start);
+                            display = JSON.stringify(JSON.parse(clean), null, 2); 
+                        }
+                    } catch(e) { display = entry.payload; }
+                    
+                    rowHtml += `<td class="col-data">
+                        <div class="dir-label">${entry.direction}</div>
+                        <code class="payload">${display}</code>
+                    </td>`;
+                } else {
+                    rowHtml += `<td class="empty-cell">-</td>`;
+                }
+            });
+            body.insertAdjacentHTML('beforeend', rowHtml + `</tr>`);
+        });
+    }
+
+    let dragIdx = null;
+    function drag(idx) { dragIdx = idx; }
+    function allowDrop(ev) { ev.preventDefault(); }
+    function drop(targetIdx) {
+        const item = activeFilters.splice(dragIdx, 1);
+        activeFilters.splice(targetIdx, 0, item);
+        buildTimeline();
+    }
+</script>
+</body>
+</html>
