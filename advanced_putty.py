@@ -6,8 +6,9 @@ import queue
 import datetime
 import os
 import time
+import json
 
-HISTORY_FILE = "ssh_wrapper_history.txt"
+HISTORY_FILE = "ssh_wrapper_history.json"
 
 class ToolTip:
     def __init__(self, widget):
@@ -21,12 +22,21 @@ class ToolTip:
         if self.tip_window:
             self.tip_window.destroy()
 
+        display_text = text
+        try:
+            # Validate and pretty-print standard top-level JSON command payloads
+            parsed_json = json.loads(text)
+            display_text = json.dumps(parsed_json, indent=4)
+        except (json.JSONDecodeError, TypeError):
+            # Fallback to displaying raw string content if it isn't JSON data
+            pass
+
         self.tip_window = tw = tk.Toplevel(self.widget)
         tw.wm_overrideredirect(True)
-        label = tk.Label(tw, text=text, justify=tk.LEFT,
+        label = tk.Label(tw, text=display_text, justify=tk.LEFT,
                       background="#ffffe0", relief=tk.SOLID, borderwidth=1,
-                      font=("Consolas", "10", "normal"), wraplength=500)
-        label.pack(ipadx=5, ipady=2)
+                      font=("Consolas", "10", "normal"), wraplength=700)
+        label.pack(ipadx=8, ipady=4)
         tw.update_idletasks()
         
         x = self.widget.winfo_rootx()
@@ -43,6 +53,7 @@ class ToolTip:
             self.tip_window.destroy()
             self.tip_window = None
 
+
 class PuttyWrapper:
     def __init__(self, root):
         self.root = root
@@ -51,6 +62,8 @@ class PuttyWrapper:
 
         self.command_history = self.load_history_from_file()
         self.is_manual_stop = False
+        self.process = None
+        self.out_queue = queue.Queue()
 
         self.menu = tk.Menu(self.root, tearoff=0)
         self.menu.add_command(label="Paste & Send", command=self.paste_and_send)
@@ -58,15 +71,14 @@ class PuttyWrapper:
         self.menu.add_separator()
         self.menu.add_command(label="Clear History", command=self.clear_history)
 
-        # --- Top Control Panel (Grid Layout Fixed) ---
+        # --- Top Control Panel ---
         top_frame = tk.LabelFrame(root, text=" Connection Settings ", padx=10, pady=10)
         top_frame.pack(fill="x", padx=10, pady=5)
         
-        # Explicit column stretching weights (Fixed loop syntax)
         top_frame.columnconfigure(1, weight=2)
         top_frame.columnconfigure(3, weight=2)
-        top_frame.columnconfigure(4, weight=1) # Give the Options frame room
-        top_frame.columnconfigure(5, weight=0) # Static size button frame
+        top_frame.columnconfigure(4, weight=1) 
+        top_frame.columnconfigure(5, weight=0) 
 
         # Row 0
         tk.Label(top_frame, text="Host/COM:").grid(row=0, column=0, sticky="w")
@@ -90,7 +102,7 @@ class PuttyWrapper:
         self.hide_entry = tk.Entry(top_frame)
         self.hide_entry.grid(row=1, column=3, sticky="ew", padx=5, pady=2)
 
-        # Column 4: Options Framework (Ensures explicit visibility)
+        # Options Frame
         opts_frame = tk.Frame(top_frame)
         opts_frame.grid(row=0, column=4, rowspan=2, padx=15, sticky="w")
         self.reconnect_var = tk.BooleanVar(value=False)
@@ -118,41 +130,68 @@ class PuttyWrapper:
         self.cmd_entry.pack(side="left", expand=True, fill="x", padx=10)
         
         self.tooltip = ToolTip(self.cmd_entry)
+        
+        # Operational Input Triggers
         self.cmd_entry.bind("<KeyRelease>", lambda e: self.tooltip.show_tip(self.cmd_entry.get()))
-        self.cmd_entry.bind("<<ComboboxSelected>>", lambda e: self.tooltip.show_tip(self.cmd_entry.get()))
+        self.cmd_entry.bind("<<ComboboxSelected>>", lambda e: self.on_combobox_select())
         self.cmd_entry.bind("<Enter>", lambda e: self.tooltip.show_tip(self.cmd_entry.get()))
         self.cmd_entry.bind("<Leave>", lambda e: self.tooltip.hide_tip())
-
         self.cmd_entry.bind("<Return>", lambda e: self.send_command())
         self.cmd_entry.bind("<Button-3>", self.show_context_menu)
+
         self.btn_send = tk.Button(cmd_frame, text="SEND DATA", command=self.send_command, state="disabled", width=12)
         self.btn_send.pack(side="right")
+        
+        self.root.after(100, self.process_queue)
 
-        self.process = None
-        self.out_queue = queue.Queue()
+    def on_combobox_select(self):
+        self.tooltip.hide_tip()
+        # Enforce microtask delay so widget string synchronization updates cleanly
+        self.root.after(50, lambda: self.tooltip.show_tip(self.cmd_entry.get()))
 
     def load_history_from_file(self):
         if os.path.exists(HISTORY_FILE):
             try:
                 with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-                    return [line.strip() for line in f.readlines() if line.strip()]
-            except: return []
+                    data = json.load(f)
+                    if isinstance(data, list):
+                        # Strip extraneous return formatting values
+                        return [str(cmd).replace("\r", "").replace("\n", "") for cmd in data if str(cmd).strip()]
+            except: 
+                return []
         return []
 
     def save_history_to_file(self):
         try:
             with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-                for cmd in self.command_history: f.write(cmd + "\n")
-        except: pass
+                json.dump(self.command_history, f, ensure_ascii=False, indent=4)
+        except: 
+            pass
 
     def clear_history(self):
         if messagebox.askyesno("Clear History", "Delete all saved commands?"):
             self.command_history = []
             self.cmd_entry['values'] = []
-            if os.path.exists(HISTORY_FILE): os.remove(HISTORY_FILE)
+            if os.path.exists(HISTORY_FILE): 
+                os.remove(HISTORY_FILE)
 
     def show_context_menu(self, event):
         self.menu.tk_popup(event.x_root, event.y_root)
+
+    def paste_to_entry(self):
+        try:
+            clipboard = self.root.clipboard_get()
+            self.cmd_entry.set(clipboard)
+        except tk.TclError:
+            pass
+
+    def paste_and_send(self):
+        try:
+            clipboard = self.root.clipboard_get()
+            self.cmd_entry.set(clipboard)
+            self.send_command()
+        except tk.TclError:
+            pass
 
     def log_to_terminal(self, message, tag=None):
         self.terminal.config(state='normal')
@@ -164,82 +203,121 @@ class PuttyWrapper:
         self.terminal.tag_config("warn", foreground="#e2c08d")
 
     def start_session(self, is_auto=False):
-        if not is_auto: self.is_manual_stop = False
+        if not is_auto: 
+            self.is_manual_stop = False
         host, port, proto = self.host_entry.get().strip(), self.port_entry.get().strip(), self.proto_var.get()
         cmd = ["plink.exe", f"-{proto}"]
         if proto == "serial":
             cmd.append(host)
-            if port: cmd.extend(["-sercfg", f"{port},8,n,1,n"])
-        else: cmd.extend(["-P", port, host])
+            if port: 
+                cmd.extend(["-sercfg", f"{port},8,n,1,n"])
+        else: 
+            cmd.extend(["-P", port, host])
 
         try:
-            self.process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, 
-                                          stderr=subprocess.STDOUT, text=True, bufsize=1, shell=False)
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            
+            self.process = subprocess.Popen(
+                cmd, 
+                stdin=subprocess.PIPE, 
+                stdout=subprocess.PIPE, 
+                stderr=subprocess.STDOUT, 
+                text=False, 
+                startupinfo=startupinfo,
+                shell=False
+            )
+            
             self.btn_connect.config(state="disabled", bg="#6c757d")
             self.btn_stop.config(state="normal")
             self.btn_send.config(state="normal")
             self.log_to_terminal(f"--- {'AUTO-RECONNECTING' if is_auto else 'OPENING'} {proto.upper()} TO {host} ---")
-            threading.Thread(target=self.read_output, daemon=True).start()
-            self.root.after(100, self.update_terminal)
+            
+            threading.Thread(target=self.read_stream, daemon=True).start()
+            threading.Thread(target=self.monitor_lifecycle, daemon=True).start()
+            
         except Exception as e:
-            self.log_to_terminal(f"Error: {e}", tag="warn")
-            self.reset_ui_buttons()
+            self.log_to_terminal(f"Connection Failed: {str(e)}", "warn")
+            self.stop_session()
 
-    def stop_session(self):
-        self.is_manual_stop = True
-        if self.process: self.process.terminate()
-        self.log_to_terminal("--- SESSION CLOSED MANUALLY ---")
-        self.reset_ui_buttons()
+    def read_stream(self):
+        buffer = bytearray()
+        while self.process and self.process.poll() is None:
+            try:
+                char = self.process.stdout.read(1)
+                if not char:
+                    break
+                if char == b'\n':
+                    line = buffer.decode('utf-8', errors='replace').rstrip('\r')
+                    self.out_queue.put(line)
+                    buffer.clear()
+                else:
+                    buffer.extend(char)
+            except Exception:
+                break
 
-    def reset_ui_buttons(self):
+    def monitor_lifecycle(self):
+        if self.process:
+            self.process.wait()
+        self.out_queue.put("PROCESS_EXIT_SIGNAL")
+
+    def process_queue(self):
+        try:
+            while True:
+                msg = self.out_queue.get_nowait()
+                if msg == "PROCESS_EXIT_SIGNAL":
+                    self.handle_disconnect_cleanup()
+                else:
+                    filter_text = self.hide_entry.get().strip()
+                    if filter_text and filter_text in msg:
+                        continue
+                    self.log_to_terminal(msg)
+        except queue.Empty:
+            pass
+        self.root.after(100, self.process_queue)
+
+    def handle_disconnect_cleanup(self):
+        self.log_to_terminal("Session disconnected.", "warn")
         self.btn_connect.config(state="normal", bg="#28a745")
         self.btn_stop.config(state="disabled")
         self.btn_send.config(state="disabled")
+        self.process = None
 
-    def read_output(self):
-        try:
-            while self.process and self.process.poll() is None:
-                line = self.process.stdout.readline()
-                if line: self.out_queue.put(line.strip())
-                else: break
-        except: pass
-        finally:
-            if self.reconnect_var.get() and not self.is_manual_stop:
-                self.log_to_terminal("Connection lost. Retrying in 3 seconds...", tag="warn")
-                time.sleep(3)
-                self.root.after(0, lambda: self.start_session(is_auto=True))
-            else: self.root.after(0, self.reset_ui_buttons)
-
-    def update_terminal(self):
-        filters = [f.strip() for f in self.hide_entry.get().split(",") if f.strip()]
-        while not self.out_queue.empty():
-            line = self.out_queue.get()
-            if not any(f.lower() in line.lower() for f in filters): self.log_to_terminal(line)
-        if self.process and self.process.poll() is None: self.root.after(100, self.update_terminal)
+        if self.reconnect_var.get() and not self.is_manual_stop:
+            self.log_to_terminal("Reconnecting context in 3 seconds...", "warn")
+            self.root.after(3000, lambda: self.start_session(is_auto=True))
 
     def send_command(self):
-        cmd = self.cmd_entry.get().strip()
-        if not cmd: return
-        if self.process and self.process.poll() is None:
+        cmd_text = self.cmd_entry.get().strip()
+        if not cmd_text or not self.process:
+            return
+
+        try:
+            # Transmit unmodified raw payload data string
+            self.process.stdin.write((cmd_text + "\n").encode('utf-8'))
+            self.process.stdin.flush()
+            self.log_to_terminal(f"-> {cmd_text}", "sent")
+
+            if cmd_text in self.command_history:
+                self.command_history.remove(cmd_text)
+            self.command_history.insert(0, cmd_text)
+            self.command_history = self.command_history[:50]
+            
+            self.cmd_entry['values'] = self.command_history
+            self.save_history_to_file()
+            self.cmd_entry.set("")
+            self.tooltip.hide_tip()
+        except Exception as e:
+            self.log_to_terminal(f"Transmission error: {str(e)}", "warn")
+
+    def stop_session(self):
+        self.is_manual_stop = True
+        if self.process:
             try:
-                if cmd in self.command_history: self.command_history.remove(cmd)
-                self.command_history.insert(0, cmd)
-                self.cmd_entry['values'] = self.command_history[:50]
-                self.save_history_to_file()
-                self.log_to_terminal(f"SEND > {cmd}", tag="sent")
-                self.process.stdin.write(cmd + "\n"); self.process.stdin.flush()
-                self.cmd_entry.set(''); self.tooltip.hide_tip()
-            except Exception as e: self.log_to_terminal(f"Error: {e}")
-
-    def paste_to_entry(self):
-        try: 
-            self.cmd_entry.insert(tk.INSERT, self.root.clipboard_get())
-            self.tooltip.show_tip(self.cmd_entry.get())
-        except: pass
-
-    def paste_and_send(self):
-        try: self.cmd_entry.set(self.root.clipboard_get()); self.send_command()
-        except: pass
+                self.process.terminate()
+            except:
+                pass
+        self.handle_disconnect_cleanup()
 
 if __name__ == "__main__":
     root = tk.Tk()
